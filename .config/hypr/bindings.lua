@@ -46,3 +46,9 @@ o.bind("SUPER + SHIFT + M", "Omarchy Spotify",
 -- it accordingly, remembering the active pack across the toggle — see
 -- OmaVibesState.qml's toggleMute()/muteCheckProc in the plugin repo.
 o.bind("SUPER + CTRL + M", "Toggle typing sounds", "omarchy shell -q io.github.mshareef-git.omavibes toggleMute")
+
+-- Super + scroll wheel adjusts volume (with OSD) instead of cycling workspaces.
+-- Note: SUPER+mouse_up/mouse_down were previously bound to Omarchy's
+-- "Scroll active workspace backward/forward". o.rebind replaces them.
+o.rebind("SUPER + mouse_up", "Volume up", { audio = "raise" })
+o.rebind("SUPER + mouse_down", "Volume down", { audio = "lower" })
