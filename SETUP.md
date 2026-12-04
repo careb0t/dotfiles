@@ -911,3 +911,25 @@ digging into keyring/daemon state again.
   - `mp4dl -p <url>` for adult sites — auto-loads `~/.config/yt-dlp/<domain>_cookies.txt`; requires `python-curl_cffi`
 - Hyprland binding for tmux terminal: `Super+Alt+Enter`
 - `lg` opens lazygit
+
+## 14. Keychron Launcher (WebHID) Access
+
+`launcher.keychron.com` fails with `FILE_ERROR_ACCESS_DENIED` on `/dev/hidraw*`
+(see `chrome://device-log`) because hidraw nodes are root-only (`crw-------`).
+`system/udev/70-keychron.rules` tags Keychron devices (vendor `3434`: M6 8K
+mouse `d049`, Ultra-Link 8K receiver `d028`) with `uaccess`. logind then
+grants an ACL only to the active local-seat user, on every replug or mode
+switch. No `0666` and no group grant.
+
+### Apply
+```bash
+sudo install -m 644 ~/dotfiles/system/udev/70-keychron.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules
+sudo udevadm trigger --action=add --subsystem-match=hidraw
+```
+
+### Verify
+```bash
+getfacl /dev/hidraw* 2>/dev/null | grep -B3 "user:$USER:rw"   # Keychron nodes listed
+```
+Then reload the launcher tab and reconnect.

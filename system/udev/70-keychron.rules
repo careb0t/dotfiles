@@ -1,0 +1,19 @@
+# Keychron devices (USB vendor ID 0x3434) -- e.g. M6 8K mouse (d049) and the
+# Ultra-Link 8K 2.4GHz receiver (d028).
+#
+# Lets the user at the active local seat open the devices' hidraw nodes
+# read-write, so Chrome's WebHID (launcher.keychron.com) can configure them.
+#
+# TAG+="uaccess" makes systemd-logind add a per-user ACL for whoever is logged
+# in on the physical seat and currently active. The ACL is removed when that
+# session ends or goes inactive. No world-writable MODE, no group grant, and SSH
+# or other non-seat sessions get nothing. Only Keychron hardware matches.
+#
+# The file has to sort before 73-seat-late.rules, or the uaccess tag is ignored.
+# Install: sudo install -m 644 70-keychron.rules /etc/udev/rules.d/
+
+# Wired USB connection, or via the 2.4GHz receiver
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3434", TAG+="uaccess"
+
+# Bluetooth connection (there is no USB idVendor, so match the HID bus 0005 name)
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", KERNELS=="0005:3434:*", TAG+="uaccess"
