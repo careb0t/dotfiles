@@ -1,0 +1,15 @@
+[Unit]
+Description=Show games Vesktop doesn't detect (Proton/Lutris/Steam) as Discord rich presence
+Documentation=file://%h/.local/bin/vesktop-game-presence
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/node %h/.local/bin/vesktop-game-presence
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=graphical-session.target

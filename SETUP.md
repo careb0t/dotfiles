@@ -933,3 +933,37 @@ sudo udevadm trigger --action=add --subsystem-match=hidraw
 getfacl /dev/hidraw* 2>/dev/null | grep -B3 "user:$USER:rw"   # Keychron nodes listed
 ```
 Then reload the launcher tab and reconnect.
+
+## 15. Vesktop Game Presence (games Vesktop doesn't detect)
+
+Vesktop 1.7's built-in Rich Presence detects games with a native scanner
+(`static/dist/game-detection-x64.node` in its app.asar) matched against Discord's
+"detectable" list, cached at `~/.config/vesktop/sessionData/arrpc-detectable-db.json`.
+Process scanning works fine under Proton, but ~15k of the ~25k games on that list have
+**no executables listed** (for example *Dawn of War IV*), so Vesktop can never show them.
+
+`~/.local/bin/vesktop-game-presence` (Node, no deps) + `vesktop-game-presence.service`
+(user unit, `WantedBy=graphical-session.target`) fill that gap. Every 5s it runs
+**Vesktop's own scanner with Vesktop's own list**. Any game Vesktop already detects is
+left alone. For the rest it finds the game itself (Lutris `GAME_NAME`, Steam
+`SteamAppId` → Steam SKU / appmanifest name, or the .exe's folder names), maps it to
+the Discord app ID, and sets the presence through `$XDG_RUNTIME_DIR/discord-ipc-0`
+under that ID, so it looks like a natively detected game. The presence clears when
+the game exits.
+
+Stowed normally. To enable it: `systemctl --user enable --now vesktop-game-presence`.
+
+```bash
+vesktop-game-presence --check                    # what's running / what Vesktop sees / what it'd add
+journalctl --user -u vesktop-game-presence -f
+```
+
+Config: `~/.config/vesktop-game-presence/config.json`. `overrides` takes
+`[{"match": "regex", "id": "<discord app id>"}]` when it guesses wrong. `ignore` takes
+regexes to skip. `fallbackClientId` takes a Discord app of your own, used for games
+that aren't on Discord's list at all (the title goes in "details"). It's re-read live.
+
+Requires Vesktop's "Rich Presence (arRPC)" setting to be on, and Vencord's
+**GameActivityToggle** panel button must not be toggled off. Either of those hides all
+game activity no matter what. After a Vesktop update the service exits and restarts
+itself to re-extract the native scanner.

@@ -1,0 +1,580 @@
+#!/usr/bin/env node
+/*
+ * vesktop-game-presence: fills the gaps in Vesktop's built-in game detection.
+ *
+ * Every few seconds it:
+ *   1. Asks Vesktop's own native game scanner (extracted from Vesktop's app.asar,
+ *      fed Vesktop's own cached Discord "detectable" database) what it can see.
+ *   2. Looks for running games itself (Proton/Wine .exe processes, Lutris and
+ *      Steam games, identified by GAME_NAME / SteamAppId / exe path).
+ *   3. For every game Vesktop would NOT show on its own, sets the presence
+ *      through Vesktop's local RPC socket under the game's real Discord app id,
+ *      so it shows exactly like natively detected games ("Playing <name>").
+ * If Vesktop already detects a game, this service stays out of the way.
+ *
+ * Usage:
+ *   vesktop-game-presence            run the daemon (what the systemd unit does)
+ *   vesktop-game-presence --check    one-shot report: what's running, what Vesktop
+ *                                    detects by itself, what this would add
+ *
+ * Config (optional): ~/.config/vesktop-game-presence/config.json
+ *   {
+ *     "interval": 5,                         // seconds between scans
+ *     "fallbackClientId": null,              // Discord app id to use for games not in
+ *                                            // Discord's database (shows its own name,
+ *                                            // with the game title as "details")
+ *     "ignore": ["regex", ...],              // matched against title and exe path
+ *     "overrides": [ { "match": "regex", "id": "discord app id" } ]
+ *   }
+ */
+"use strict";
+
+const fs = require("fs");
+const net = require("net");
+const os = require("os");
+const path = require("path");
+
+const HOME = os.homedir();
+const XDG_CONFIG = process.env.XDG_CONFIG_HOME || path.join(HOME, ".config");
+const XDG_CACHE = process.env.XDG_CACHE_HOME || path.join(HOME, ".cache");
+const RUNTIME_DIR = process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid()}`;
+
+const CONFIG_PATH = path.join(XDG_CONFIG, "vesktop-game-presence", "config.json");
+const VESKTOP_DIR = path.join(XDG_CONFIG, "vesktop");
+const VESKTOP_SETTINGS = path.join(VESKTOP_DIR, "settings.json");
+const DB_PATH = path.join(VESKTOP_DIR, "sessionData", "arrpc-detectable-db.json");
+const ASAR_CANDIDATES = [
+    process.env.VESKTOP_ASAR,
+    "/opt/vesktop/resources/app.asar",
+    "/usr/lib/vesktop/app.asar",
+    "/usr/lib/vesktop/resources/app.asar"
+].filter(Boolean);
+
+const CHECK_MODE = process.argv.includes("--check");
+const log = (...a) => console.log(...a);
+
+// ---------------------------------------------------------------- config
+
+function loadConfig() {
+    let cfg = {};
+    try {
+        cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+    } catch (e) {
+        if (e.code !== "ENOENT") log(`[config] ignoring unreadable ${CONFIG_PATH}: ${e.message}`);
+    }
+    return {
+        interval: Math.max(2, Number(cfg.interval) || 5),
+        fallbackClientId: cfg.fallbackClientId || null,
+        ignore: (cfg.ignore || []).map(r => new RegExp(r, "i")),
+        overrides: (cfg.overrides || []).map(o => ({ re: new RegExp(o.match, "i"), id: String(o.id) }))
+    };
+}
+
+// ---------------------------------------------------------------- Vesktop's native scanner
+
+function findAsar() {
+    return ASAR_CANDIDATES.find(p => fs.existsSync(p)) || null;
+}
+
+/** Extract static/dist/game-detection-<arch>.node from app.asar (cached per asar version). */
+function extractNative(asarPath) {
+    const st = fs.statSync(asarPath);
+    const cacheDir = path.join(XDG_CACHE, "vesktop-game-presence");
+    const out = path.join(cacheDir, `game-detection-${process.arch}-${st.size}-${Math.floor(st.mtimeMs)}.node`);
+    if (fs.existsSync(out)) return out;
+
+    const fd = fs.openSync(asarPath, "r");
+    try {
+        const head = Buffer.alloc(16);
+        fs.readSync(fd, head, 0, 16, 0);
+        const headerPickleSize = head.readUInt32LE(4);
+        const headerLen = head.readUInt32LE(12);
+        const hbuf = Buffer.alloc(headerLen);
+        fs.readSync(fd, hbuf, 0, headerLen, 16);
+        const header = JSON.parse(hbuf.toString("utf8"));
+
+        let node = header;
+        for (const part of ["static", "dist", `game-detection-${process.arch}.node`]) {
+            node = node.files?.[part];
+            if (!node) throw new Error(`game-detection-${process.arch}.node not found in ${asarPath}`);
+        }
+
+        fs.mkdirSync(cacheDir, { recursive: true });
+        for (const f of fs.readdirSync(cacheDir)) if (f.startsWith("game-detection-")) fs.rmSync(path.join(cacheDir, f));
+
+        if (node.unpacked) {
+            fs.copyFileSync(path.join(asarPath + ".unpacked", "static", "dist", `game-detection-${process.arch}.node`), out);
+        } else {
+            const buf = Buffer.alloc(node.size);
+            fs.readSync(fd, buf, 0, node.size, 8 + headerPickleSize + Number(node.offset));
+            fs.writeFileSync(out + ".tmp", buf);
+            fs.renameSync(out + ".tmp", out);
+        }
+        return out;
+    } finally {
+        fs.closeSync(fd);
+    }
+}
+
+// ---------------------------------------------------------------- Discord detectable DB
+
+const ROMAN = { ii: 2, iii: 3, iv: 4, v: 5, vi: 6, vii: 7, viii: 8, ix: 9, x: 10, xi: 11, xii: 12, xiii: 13, xiv: 14, xv: 15 };
+const GENERIC_KEYS = new Set(["game", "main", "launcher", "start", "client", "bin", "binaries", "win64", "win32", "x64", "x86", "app", "play", "run", "shipping", "program files", "programfiles", "games"]);
+
+/** Name -> comparison key: lowercase, no punctuation/spaces, roman numerals as digits. */
+function nameKey(s) {
+    if (!s) return "";
+    let t = s
+        .normalize("NFKD")
+        .replace(/[̀-ͯ]/g, "")
+        .replace(/([a-z])([A-Z])/g, "$1 $2") // CamelCase -> words
+        .toLowerCase()
+        .replace(/[™®©]/g, "")
+        .replace(/&/g, " and ")
+        .replace(/(\d)[,.](\d{3})/g, "$1$2") // 40,000 -> 40000
+        .replace(/[^a-z0-9]+/g, " ")
+        .trim();
+    const words = t.split(" ").filter(Boolean);
+    const conv = words.map((w, i) => (ROMAN[w] ? String(ROMAN[w]) : w === "i" && i === words.length - 1 && i > 0 ? "1" : w));
+    if (conv[0] === "the" && conv.length > 1) conv.shift();
+    return conv.join("");
+}
+
+/** Strip platform/build noise off an exe basename: "Foo-Win64-Shipping.exe" -> "Foo" */
+function exeStem(base) {
+    return base
+        .replace(/\.exe$/i, "")
+        .replace(/[-_ ]?(win64|win32|x64|x86|64bit|32bit|shipping|dx1[12]|vulkan|launcher)\b/gi, "")
+        .replace(/[-_ ]?(64|32)$/i, "");
+}
+
+class Database {
+    constructor() {
+        this.mtime = 0;
+        this.byId = new Map();
+        this.bySteam = new Map();
+        this.byKey = new Map();
+    }
+
+    refresh() {
+        let st;
+        try {
+            st = fs.statSync(DB_PATH);
+        } catch {
+            return false;
+        }
+        if (st.mtimeMs === this.mtime) return true;
+        const list = JSON.parse(fs.readFileSync(DB_PATH, "utf8"));
+        this.list = list;
+        this.byId.clear();
+        this.bySteam.clear();
+        this.byKey.clear();
+        for (const g of list) {
+            this.byId.set(g.id, g);
+            for (const sku of g.third_party_skus || []) if (sku.distributor === "steam" && sku.id) this.bySteam.set(String(sku.id), g);
+            for (const n of [g.name, ...(g.aliases || [])]) {
+                const k = nameKey(n);
+                if (k.length >= 4 && !this.byKey.has(k)) this.byKey.set(k, g);
+            }
+        }
+        this.mtime = st.mtimeMs;
+        log(`[db] loaded ${list.length} detectable games`);
+        return true;
+    }
+
+    lookupName(s) {
+        const k = nameKey(s);
+        if (k.length < 4 || GENERIC_KEYS.has(k)) return null;
+        return this.byKey.get(k) || null;
+    }
+}
+
+// ---------------------------------------------------------------- Steam app names
+
+let steamNames = null;
+function steamName(appid) {
+    if (!steamNames) {
+        steamNames = new Map();
+        const libs = new Set([path.join(HOME, ".local/share/Steam"), path.join(HOME, ".steam/steam")]);
+        try {
+            const vdf = fs.readFileSync(path.join(HOME, ".local/share/Steam/steamapps/libraryfolders.vdf"), "utf8");
+            for (const m of vdf.matchAll(/"path"\s+"([^"]+)"/g)) libs.add(m[1]);
+        } catch {}
+        for (const lib of libs) {
+            let files = [];
+            try {
+                files = fs.readdirSync(path.join(lib, "steamapps"));
+            } catch {
+                continue;
+            }
+            for (const f of files) {
+                const m = f.match(/^appmanifest_(\d+)\.acf$/);
+                if (!m) continue;
+                try {
+                    const acf = fs.readFileSync(path.join(lib, "steamapps", f), "utf8");
+                    const name = acf.match(/"name"\s+"([^"]+)"/)?.[1];
+                    if (name) steamNames.set(m[1], name);
+                } catch {}
+            }
+        }
+        setTimeout(() => (steamNames = null), 10 * 60 * 1000).unref(); // pick up new installs
+    }
+    return steamNames.get(String(appid)) || null;
+}
+
+// ---------------------------------------------------------------- process scan
+
+// Wine/Proton helper executables that are never "the game"
+const HELPER_EXES = new Set(
+    [
+        "umu.exe", "steam.exe", "steamwebhelper.exe", "explorer.exe", "services.exe", "winedevice.exe", "plugplay.exe",
+        "svchost.exe", "rpcss.exe", "conhost.exe", "cmd.exe", "start.exe", "rundll32.exe", "tabtip.exe", "wineboot.exe",
+        "winemenubuilder.exe", "iexplore.exe", "msiexec.exe", "regedit.exe", "reg.exe", "unitycrashhandler64.exe",
+        "unitycrashhandler32.exe", "crashreportclient.exe", "crashpad_handler.exe", "crashsender.exe", "bugsplat.exe",
+        "easyanticheat.exe", "easyanticheat_eos.exe", "start_protected_game.exe", "battleye.exe", "beservice.exe",
+        "dxsetup.exe", "vc_redist.x64.exe", "vc_redist.x86.exe", "vcredist_x64.exe", "vcredist_x86.exe", "unarc.exe",
+        "quickbms.exe", "ucrtbase.exe", "xalia.exe", "winedbg.exe", "wineconsole.exe", "webhelper.exe", "cefprocess.exe", "qtwebengineprocess.exe"
+    ]
+);
+const HELPER_RE = /^(unins\d*|setup|install(er)?|.*redist.*|.*crash.*report.*|.*uninstall.*)\.exe$/i;
+// Linux-side wrappers that carry game env vars but aren't the game
+const LINUX_WRAPPER_RE =
+    /(^|\/)(python[\d.]*|bash|sh|zsh|reaper|steam-launch-wrapper|srt-bwrap|pv-adverb|bwrap|gamemoderun|gamescope|mangohud|umu-run|umu-shim|proton|wine(64)?(-preloader)?|wineserver|wine64-preloader|steam|steamwebhelper|lutris|lutris-wrapper|xdg-open|timeout|env|strace)$/;
+const LINUX_WRAPPER_PATH_RE = /\/(pressure-vessel|steam-runtime|steamrt\d*|umu\/|compatibilitytools\.d\/|Steam\/ubuntu12_)/;
+
+function readProc(pid, file) {
+    try {
+        return fs.readFileSync(`/proc/${pid}/${file}`);
+    } catch {
+        return null;
+    }
+}
+
+function parseEnv(buf) {
+    const env = {};
+    if (!buf) return env;
+    for (const kv of buf.toString("utf8").split("\0")) {
+        const i = kv.indexOf("=");
+        if (i > 0) env[kv.slice(0, i)] = kv.slice(i + 1);
+    }
+    return env;
+}
+
+const BOOT_TIME = (() => {
+    const m = fs.readFileSync("/proc/stat", "utf8").match(/^btime (\d+)/m);
+    return m ? Number(m[1]) : 0;
+})();
+
+function startTimeMs(pid) {
+    const stat = readProc(pid, "stat")?.toString();
+    if (!stat) return Date.now();
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    return (BOOT_TIME + Number(fields[19]) / 100) * 1000; // CLK_TCK = 100 on Linux
+}
+
+function steamAppIdOf(env) {
+    for (const v of [env.SteamAppId, env.SteamGameId, env.STEAM_COMPAT_APP_ID, (env.GAMEID || "").replace(/^umu-/, "")]) {
+        if (v && /^\d+$/.test(v) && v !== "0") return v;
+    }
+    return null;
+}
+
+/** Return the list of candidate game processes for the current user. */
+function scanProcesses(cfg) {
+    const uid = process.getuid();
+    const out = [];
+    for (const ent of fs.readdirSync("/proc")) {
+        if (!/^\d+$/.test(ent)) continue;
+        const pid = Number(ent);
+        let st;
+        try {
+            st = fs.statSync(`/proc/${pid}`);
+        } catch {
+            continue;
+        }
+        if (st.uid !== uid) continue;
+        const cmd = readProc(pid, "cmdline");
+        if (!cmd || !cmd.length) continue;
+        const argv = cmd.toString("utf8").split("\0").filter(Boolean);
+        const argv0 = argv[0] || "";
+
+        const winPath = argv0.replace(/\\/g, "/");
+        const isExe = /\.exe$/i.test(winPath);
+        let kind = null;
+        if (isExe) {
+            const base = path.posix.basename(winPath).toLowerCase();
+            if (/^[a-z]:\/windows\//i.test(winPath) || /\/windows\/system32\//i.test(winPath)) continue;
+            if (/\/(share\/wine|lib(32|64)?\/wine|compatibilitytools\.d|steamapps\/common\/proton[^/]*)\//i.test(winPath)) continue; // Proton/Wine's own tools
+            if (HELPER_EXES.has(base) || HELPER_RE.test(base)) continue;
+            if (/\/(steam|common files)\//i.test(winPath) && /^[a-z]:\/program files( \(x86\))?\/(steam|common files)\//i.test(winPath)) continue;
+            kind = "wine";
+        }
+
+        const env = parseEnv(readProc(pid, "environ"));
+        const lutrisName = env.LUTRIS_GAME_UUID ? env.GAME_NAME || null : null;
+        const steamId = steamAppIdOf(env);
+
+        if (!kind) {
+            // Native Linux game launched by Lutris or Steam
+            if (!lutrisName && !steamId) continue;
+            let exe = "";
+            try {
+                exe = fs.readlinkSync(`/proc/${pid}/exe`);
+            } catch {}
+            if (LINUX_WRAPPER_RE.test(exe) || LINUX_WRAPPER_PATH_RE.test(exe) || LINUX_WRAPPER_RE.test(argv0)) continue;
+            kind = "native";
+        }
+
+        const exePath = kind === "wine" ? winPath : (() => { try { return fs.readlinkSync(`/proc/${pid}/exe`); } catch { return argv0; } })();
+        const cand = { pid, kind, exePath, lutrisName, steamId, steamName: steamId ? steamName(steamId) : null };
+        const hay = [lutrisName, cand.steamName, exePath].filter(Boolean).join("\n");
+        if (cfg.ignore.some(re => re.test(hay))) continue;
+        out.push(cand);
+    }
+    return out;
+}
+
+/** Work out which Discord app a candidate is. Returns { id, name, via, title } or { title } if unknown. */
+function resolve(cand, db, cfg) {
+    const dirs = cand.exePath.split("/").slice(0, -1).reverse().slice(0, 3); // nearest folders first
+    const base = path.posix.basename(cand.exePath);
+    const title = cand.lutrisName || cand.steamName || dirs.find(d => nameKey(d).length >= 4 && !GENERIC_KEYS.has(nameKey(d))) || exeStem(base);
+    const hay = [cand.lutrisName, cand.steamName, cand.exePath].filter(Boolean).join("\n");
+
+    for (const o of cfg.overrides) if (o.re.test(hay)) return { id: o.id, name: db.byId.get(o.id)?.name || o.id, via: "override", title };
+    if (cand.steamId && db.bySteam.has(cand.steamId)) {
+        const g = db.bySteam.get(cand.steamId);
+        return { id: g.id, name: g.name, via: `steam app ${cand.steamId}`, title };
+    }
+    for (const [label, s] of [["lutris name", cand.lutrisName], ["steam name", cand.steamName], ...dirs.map(d => ["folder", d]), ["exe name", exeStem(base)]]) {
+        const g = s && db.lookupName(s);
+        if (g) return { id: g.id, name: g.name, via: `${label} "${s}"`, title };
+    }
+    return { title };
+}
+
+// ---------------------------------------------------------------- RPC client (one socket per presence)
+
+function findIpcSocket() {
+    for (let i = 0; i < 10; i++) {
+        const p = path.join(RUNTIME_DIR, `discord-ipc-${i}`);
+        try {
+            if (fs.statSync(p).isSocket()) return p;
+        } catch {}
+    }
+    return null;
+}
+
+class Presence {
+    constructor(clientId, activity, pid, label) {
+        this.label = label;
+        this.closed = false;
+        this.buf = Buffer.alloc(0);
+        const sockPath = findIpcSocket();
+        if (!sockPath) {
+            this.closed = true;
+            return;
+        }
+        this.sock = net.createConnection(sockPath);
+        this.sock.on("connect", () => this.send(0, { v: 1, client_id: clientId }));
+        this.sock.on("data", d => this.onData(d, pid, activity));
+        this.sock.on("error", e => log(`[rpc] ${label}: ${e.message}`));
+        this.sock.on("close", () => (this.closed = true));
+    }
+
+    send(op, obj) {
+        const body = Buffer.from(JSON.stringify(obj));
+        const head = Buffer.alloc(8);
+        head.writeUInt32LE(op, 0);
+        head.writeUInt32LE(body.length, 4);
+        this.sock.write(Buffer.concat([head, body]));
+    }
+
+    onData(d, pid, activity) {
+        this.buf = Buffer.concat([this.buf, d]);
+        while (this.buf.length >= 8) {
+            const op = this.buf.readUInt32LE(0);
+            const len = this.buf.readUInt32LE(4);
+            if (this.buf.length < 8 + len) return;
+            const msg = JSON.parse(this.buf.subarray(8, 8 + len).toString("utf8"));
+            this.buf = this.buf.subarray(8 + len);
+            if (op === 2) {
+                log(`[rpc] ${this.label}: closed by Vesktop: ${msg.message || JSON.stringify(msg)}`);
+            } else if (op === 3) {
+                this.send(4, msg); // ping -> pong
+            } else if (msg.evt === "READY") {
+                this.send(1, { cmd: "SET_ACTIVITY", nonce: String(Date.now()), args: { pid, activity } });
+            } else if (msg.cmd === "SET_ACTIVITY") {
+                if (msg.evt === "ERROR") log(`[rpc] ${this.label}: SET_ACTIVITY failed: ${JSON.stringify(msg.data)}`);
+                else log(`[rpc] showing "${msg.data?.name}" (${this.label})`);
+            }
+        }
+    }
+
+    close() {
+        this.closed = true;
+        this.sock?.end();
+        this.sock?.destroy();
+    }
+}
+
+// ---------------------------------------------------------------- main loop
+
+function vesktopArrpcEnabled() {
+    try {
+        return JSON.parse(fs.readFileSync(VESKTOP_SETTINGS, "utf8")).arRPC !== false;
+    } catch {
+        return true;
+    }
+}
+
+function loadNative() {
+    const asar = findAsar();
+    if (!asar) {
+        log("[native] Vesktop app.asar not found (set VESKTOP_ASAR); can't ask Vesktop what it detects");
+        return null;
+    }
+    try {
+        const n = require(extractNative(asar));
+        n._asar = asar;
+        n._asarMtime = fs.statSync(asar).mtimeMs;
+        return n;
+    } catch (e) {
+        log(`[native] failed to load Vesktop's game scanner: ${e.message}`);
+        return null;
+    }
+}
+
+async function nativeDetected(native, db) {
+    // What Vesktop's own scanner sees with Vesktop's own database. If the scanner
+    // is unavailable, assume Vesktop handles any game whose entry lists executables.
+    if (!native) return null;
+    if (native._dbMtime !== db.mtime) {
+        native.setDetectableDatabase(db.list);
+        native._dbMtime = db.mtime;
+    }
+    return native.getRunningGames();
+}
+
+async function tick(state) {
+    const { cfg, db } = state;
+
+    if (!db.refresh()) {
+        if (!state.warnedDb) log(`[db] ${DB_PATH} not found yet (start Vesktop with arRPC enabled)`);
+        state.warnedDb = true;
+        return [];
+    }
+
+    // Reload the native scanner if Vesktop got updated.
+    if (state.native && fs.existsSync(state.native._asar) && fs.statSync(state.native._asar).mtimeMs !== state.native._asarMtime) {
+        log("[native] Vesktop was updated; reloading its game scanner (needs service restart)");
+        process.exit(75); // systemd restarts us; a .node can't be unloaded in-process
+    }
+
+    const detected = await nativeDetected(state.native, db);
+    const detIds = new Set((detected || []).map(g => g.id));
+    const detPids = new Set((detected || []).map(g => g.pid));
+
+    // Group candidates into games
+    const games = new Map();
+    for (const cand of scanProcesses(cfg)) {
+        const r = resolve(cand, db, cfg);
+        const key = r.id || `title:${nameKey(r.title)}`;
+        const g = games.get(key) || { key, ...r, pids: [], cands: [] };
+        g.pids.push(cand.pid);
+        g.cands.push(cand);
+        games.set(key, g);
+    }
+
+    const report = [];
+    for (const g of games.values()) {
+        g.pid = Math.min(...g.pids);
+        if (detected) {
+            g.builtin = (g.id && detIds.has(g.id)) || g.pids.some(p => detPids.has(p));
+        } else {
+            g.builtin = !!(g.id && db.byId.get(g.id)?.executables?.length);
+        }
+        g.clientId = g.id || cfg.fallbackClientId;
+        report.push(g);
+    }
+    return report.map(g => Object.assign(g, { detectedByVesktop: detected }));
+}
+
+async function check() {
+    const state = { cfg: loadConfig(), db: new Database(), native: loadNative() };
+    log(`Vesktop arRPC setting: ${vesktopArrpcEnabled() ? "enabled" : "DISABLED (nothing will show either way)"}`);
+    log(`RPC socket: ${findIpcSocket() || "not found (is Vesktop running?)"}`);
+    log(`Vesktop's native scanner: ${state.native ? "loaded from " + state.native._asar : "unavailable (falling back to heuristic)"}`);
+    const games = await tick(state);
+    const det = games[0]?.detectedByVesktop ?? (state.native ? await state.native.getRunningGames() : null);
+    log(`\nVesktop detects on its own: ${det ? (det.length ? det.map(g => `${g.name} (pid ${g.pid})`).join(", ") : "nothing") : "unknown"}`);
+    if (!games.length) return log("No running games found by this service.");
+    log("\nRunning games found by this service:");
+    for (const g of games) {
+        const what = g.builtin
+            ? "Vesktop already shows this -> service stays OFF for it"
+            : g.clientId
+              ? `NOT detected by Vesktop -> service would show "${g.name || g.title}" (app ${g.clientId}${g.via ? ", matched by " + g.via : ", fallback app"})`
+              : `NOT detected by Vesktop, and not in Discord's database -> can't show it (add an override or fallbackClientId)`;
+        log(`  - ${g.title}  [pid ${g.pid}, ${g.cands[0].exePath}]\n      ${what}`);
+    }
+}
+
+async function daemon() {
+    const state = { cfg: loadConfig(), db: new Database(), native: loadNative(), active: new Map(), retryAt: new Map() };
+    log(`[start] scanning every ${state.cfg.interval}s; native scanner ${state.native ? "loaded" : "unavailable"}`);
+
+    let cfgMtime = 0;
+    const loop = async () => {
+        try {
+            const m = fs.existsSync(CONFIG_PATH) ? fs.statSync(CONFIG_PATH).mtimeMs : 0;
+            if (m !== cfgMtime) {
+                cfgMtime = m;
+                state.cfg = loadConfig();
+            }
+
+            const enabled = vesktopArrpcEnabled() && findIpcSocket();
+            const games = enabled ? await tick(state) : [];
+            const want = new Map();
+            for (const g of games) {
+                if (g.builtin || !g.clientId) continue;
+                want.set(g.key, g);
+            }
+
+            // Drop presences for games that exited (or that Vesktop now handles itself)
+            for (const [key, p] of state.active) {
+                if (!want.has(key) || p.closed) {
+                    if (!p.closed) log(`[rpc] clearing ${p.label}`);
+                    p.close();
+                    state.active.delete(key);
+                    if (want.has(key)) state.retryAt.set(key, Date.now() + 30_000);
+                }
+            }
+
+            for (const [key, g] of want) {
+                if (state.active.has(key) || (state.retryAt.get(key) || 0) > Date.now()) continue;
+                const activity = { timestamps: { start: Math.floor(startTimeMs(g.pid)) } };
+                if (!g.id) activity.details = g.title; // fallback app: put the real title in details
+                const label = `${g.name || g.title} via ${g.via || "fallback"}`;
+                log(`[game] ${g.title} is running and Vesktop doesn't detect it; setting presence`);
+                state.active.set(key, new Presence(g.clientId, activity, g.pid, label));
+            }
+        } catch (e) {
+            log(`[loop] ${e.stack || e}`);
+        }
+        setTimeout(loop, state.cfg.interval * 1000);
+    };
+    loop();
+
+    const shutdown = () => {
+        for (const p of state.active.values()) p.close();
+        process.exit(0);
+    };
+    process.on("SIGTERM", shutdown);
+    process.on("SIGINT", shutdown);
+}
+
+(CHECK_MODE ? check() : daemon()).catch(e => {
+    console.error(e);
+    process.exit(1);
+});
