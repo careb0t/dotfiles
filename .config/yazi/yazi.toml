@@ -13,8 +13,9 @@ rules = [
 	{ mime = "text/*", use = [ "edit", "reveal" ] },
 	# Image
 	{ mime = "image/*", use = [ "open", "reveal" ] },
-	# Media
-	{ mime = "{audio,video}/*", use = [ "play", "reveal" ] },
+	# Media (video -> Omaview; audio keeps yazi's default player)
+	{ mime = "video/*", use = [ "omaview", "reveal" ] },
+	{ mime = "audio/*", use = [ "play", "reveal" ] },
 	# Archive
 	{ mime = "application/{zip,rar,7z*,tar,gzip,xz,zstd,bzip*,lzma,compress,archive,cpio,arj,xar,ms-cab*}", use = [ "extract", "reveal" ] },
 	# JSON
@@ -26,6 +27,9 @@ rules = [
 	{ url = "*", use = [ "open", "reveal" ] },
 ]
 [opener]
+omaview = [
+	{ run = 'omaview open "$@"', orphan = true, desc = "Omaview" },
+]
 edit = [
 	{ run = 'nvim %s', block = true },
 ]
