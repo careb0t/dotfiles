@@ -52,3 +52,8 @@ o.bind("SUPER + CTRL + M", "Toggle typing sounds", "omarchy shell -q io.github.m
 -- "Scroll active workspace backward/forward". o.rebind replaces them.
 o.rebind("SUPER + mouse_up", "Volume up", { audio = "raise" })
 o.rebind("SUPER + mouse_down", "Volume down", { audio = "lower" })
+
+-- Claude Code in the default terminal.
+-- Note: SUPER+SHIFT+C was previously bound to the HEY Calendar webapp.
+-- o.rebind replaces it.
+o.rebind("SUPER + SHIFT + C", "Claude", "omarchy-agent --agent claude")
